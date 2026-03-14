@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Survival — Continuous Spawn + Heals (Stable)</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  canvas{display:block;background:#0a0a12}
+  #upgradeMenu{
+    position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
+    background:#111;color:#fff;padding:16px;border:2px solid #fff;display:none;width:340px;z-index:20
+  }
+  #upgradeMenu h3{margin:0 0 10px 0;text-align:center;font-family:sans-serif}
+  .upgradeBtn{display:block;margin:8px 0;padding:10px;background:#222;border:1px solid #fff;color:#fff;cursor:pointer;text-align:left;font-family:sans-serif}
+  .upgradeBtn:hover{background:#333}
+  .upgradeTitle{font-weight:700;display:block}
+  .upgradeDesc{font-size:12px;color:#bbb}
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<div id="upgradeMenu" aria-hidden="true"></div>
+
+<script>
+/* ===================== Core setup ===================== */
+const FIXED_WIDTH = 1280, FIXED_HEIGHT = 720;
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+let scale = 1, offsetX = 0, offsetY = 0;
+function resizeCanvas(){
+  const ww = window.innerWidth, wh = window.innerHeight;
+  const sx = ww / FIXED_WIDTH, sy = wh / FIXED_HEIGHT;
+  scale = Math.min(sx, sy);
+  canvas.width = ww; canvas.height = wh;
+  offsetX = (ww - FIXED_WIDTH * scale) / 2;
+  offsetY = (wh - FIXED_HEIGHT * scale) / 2;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+/* ===================== Input ===================== */
+const keys = {};
+window.addEventListener('keydown', e => keys[e.key] = true);
+window.addEventListener('keyup', e => keys[e.key] = false);
+
+/* ===================== Player ===================== */
+const player = {
+  x: FIXED_WIDTH/2, y: FIXED_HEIGHT/2, radius:16,
+  speed: 5.0, // faster base movement
+  hp:100, maxHp:100,
+  xp:0, xpToLevel:50, level:1,
+  score:0,
+  weapons: [],
+  bulletDamage:4, bulletSpeed:9, fireRateBonus:0,
+  pierce:0, explosiveBullets:false, critChance:0.05, critMultiplier:2.0,
+  magnetRange:120
+};
+
+/* ===================== XP & heals ===================== */
+let xpOrbs = [];
+function spawnXP(x,y,amount=5){
+  xpOrbs.push({x,y,radius:6,amount,vx:(Math.random()-0.5)*2,vy:(Math.random()-0.5)*2,alpha:1});
+}
+function updateXP(dt){
+  for (const orb of xpOrbs){
+    orb.x += orb.vx; orb.y += orb.vy;
+    const dx = player.x - orb.x, dy = player.y - orb.y;
+    const dist = Math.hypot(dx,dy) || 1;
+    if (dist < player.magnetRange){
+      orb.vx += (dx/dist)*0.4; orb.vy += (dy/dist)*0.4;
+    }
+    if (dist < player.radius + orb.radius){ player.xp += orb.amount; orb.collected = true; }
+    orb.alpha = Math.max(0.25, orb.alpha - 0.0005*dt);
+  }
+  xpOrbs = xpOrbs.filter(o => !o.collected);
+}
+
+let healItems = [];
+function spawnHeal(x,y){
+  healItems.push({x,y,radius:8,healAmount:20,vx:(Math.random()-0.5)*1.2,vy:(Math.random()-0.5)*1.2,alpha:1});
+}
+function updateHealItems(dt){
+  for (const h of healItems){
+    h.x += h.vx; h.y += h.vy;
+    h.vx *= 0.98; h.vy *= 0.98;
+    const dx = player.x - h.x, dy = player.y - h.y;
+    const dist = Math.hypot(dx,dy) || 1;
+    if (dist < player.magnetRange*0.6){ h.vx += (dx/dist)*0.25; h.vy += (dy/dist)*0.25; }
+    if (dist < player.radius + h.radius){
+      player.hp = Math.min(player.maxHp, player.hp + h.healAmount);
+      h.collected = true;
+    }
+    h.alpha = Math.max(0.35, h.alpha - 0.0005*dt);
+  }
+  healItems = healItems.filter(h => !h.collected);
+}
+
+/* ===================== Upgrades & pause ===================== */
+const upgradeMenu = document.getElementById('upgradeMenu');
+let gamePaused = false, gameOver = false;
+
+const upgradePool = [
+  {id:'dmg', title:'+Damage', desc:'Increase all weapon damage by 20%.', apply:()=>{player.bulletDamage *= 1.2}},
+  {id:'firerate', title:'+Fire Rate', desc:'Reduce weapon cooldowns by ~10%.', apply:()=>{player.fireRateBonus += 30}},
+  {id:'movespeed', title:'+Move Speed', desc:'Move 40% faster.', apply:()=>{player.speed *= 1.4}},
+  {id:'maxhp', title:'+Max HP', desc:'Increase max HP by 25 and heal 25.', apply:()=>{player.maxHp += 25; player.hp = Math.min(player.maxHp, player.hp + 25)}},
+  {id:'pierce', title:'Piercing Shots', desc:'Bullets can hit an extra enemy.', apply:()=>{player.pierce += 1}},
+  {id:'explosive', title:'Explosive Bullets', desc:'Bullets create small explosions on hit.', apply:()=>{player.explosiveBullets = true}},
+  {id:'crit', title:'Critical Hits', desc:'+5% crit chance, +0.5x crit damage.', apply:()=>{player.critChance += 0.05; player.critMultiplier += 0.5}},
+  {id:'magnet', title:'Magnet Range', desc:'Increase XP pickup range by 40.', apply:()=>{player.magnetRange += 40}},
+  {id:'shotgun+', title:'Unlock Shotgun', desc:'Add a short-range shotgun blast.', apply:()=>{ if (!player.weapons.find(w=>w.type==='shotgun')) addWeapon('shotgun'); else player.bulletDamage *= 1.1 }},
+  {id:'drone+', title:'+Drone', desc:'Add or upgrade orbiting drones.', apply:()=>{ const w = player.weapons.find(w=>w.type==='drone'); if (w){ w.droneCount++; initDrones(w.droneCount);} else addWeapon('drone') }},
+  {id:'missile+', title:'Missile Launcher', desc:'Add or improve homing missiles.', apply:()=>{ if (!player.weapons.find(w=>w.type==='missile')) addWeapon('missile'); else player.bulletDamage *= 1.1 }},
+  {id:'laser+', title:'Laser Beam', desc:'Add or improve piercing laser.', apply:()=>{ if (!player.weapons.find(w=>w.type==='laser')) addWeapon('laser'); else player.bulletDamage *= 1.1 }},
+  {id:'lightning+', title:'Chain Lightning', desc:'Add or +1 bounce to lightning.', apply:()=>{ const w = player.weapons.find(w=>w.type==='lightning'); if (!w) addWeapon('lightning'); else w.chains++ }},
+  {id:'flame+', title:'Flamethrower', desc:'Add or boost short-range flamethrower.', apply:()=>{ if (!player.weapons.find(w=>w.type==='flame')) addWeapon('flame'); else player.bulletDamage *= 1.1 }},
+  {id:'minion+', title:'+Minion', desc:'Add or upgrade minion helpers.', apply:()=>{ const w = player.weapons.find(w=>w.type==='minion'); if (w){ w.minionCount++; initMinions(w.minionCount);} else addWeapon('minion') }}
+];
+
+function getRandomUpgrades(count=3){
+  const pool = [...upgradePool], out=[];
+  while(out.length < count && pool.length){
+    const i = Math.floor(Math.random()*pool.length);
+    out.push(pool.splice(i,1)[0]);
+  }
+  return out;
+}
+
+function openUpgradeMenu(){
+  upgradeMenu.innerHTML = '<h3>Level Up — Choose an Upgrade</h3>';
+  const choices = getRandomUpgrades(3);
+  for (const upg of choices){
+    const btn = document.createElement('div');
+    btn.className = 'upgradeBtn';
+    btn.innerHTML = `<span class="upgradeTitle">${upg.title}</span><span class="upgradeDesc">${upg.desc}</span>`;
+    btn.onclick = () => { upg.apply(); closeUpgradeMenu(); };
+    upgradeMenu.appendChild(btn);
+  }
+  upgradeMenu.style.display = 'block';
+  upgradeMenu.setAttribute('aria-hidden','false');
+  gamePaused = true;
+}
+function closeUpgradeMenu(){
+  upgradeMenu.style.display = 'none';
+  upgradeMenu.setAttribute('aria-hidden','true');
+  gamePaused = false;
+}
+function checkLevelUp(){
+  while (player.xp >= player.xpToLevel){
+    player.xp -= player.xpToLevel;
+    player.level++;
+    player.xpToLevel = Math.floor(player.xpToLevel * 1.25);
+    openUpgradeMenu();
+  }
+}
+
+/* ===================== Utilities ===================== */
+function worldToScreen(x,y){ return { x: x*scale + offsetX, y: y*scale + offsetY }; }
+function drawCircle(x,y,r,color,alpha=1){
+  const p = worldToScreen(x,y);
+  ctx.globalAlpha = alpha;
+  ctx.beginPath(); ctx.arc(p.x,p.y,r*scale,0,Math.PI*2); ctx.fillStyle = color; ctx.fill();
+  ctx.globalAlpha = 1;
+}
+function drawLine(x1,y1,x2,y2,w,color){
+  const p1 = worldToScreen(x1,y1), p2 = worldToScreen(x2,y2);
+  ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y);
+  ctx.strokeStyle = color; ctx.lineWidth = w*scale; ctx.stroke();
+}
+function distance(x1,y1,x2,y2){ return Math.hypot(x2-x1, y2-y1); }
+
+/* ===================== Enemies (continuous spawn) ===================== */
+let enemies = [], enemyProjectiles = [];
+let timeElapsed = 0, enemySpawnTimer = 0, bossTimer = 0;
+const MAX_ENEMIES_ON_SCREEN = 28;
+
+function spawnEnemy(type){
+  let x,y; const side = Math.floor(Math.random()*4);
+  if (side===0){ x = Math.random()*FIXED_WIDTH; y = -40; }
+  else if (side===1){ x = FIXED_WIDTH+40; y = Math.random()*FIXED_HEIGHT; }
+  else if (side===2){ x = Math.random()*FIXED_WIDTH; y = FIXED_HEIGHT+40; }
+  else { x = -40; y = Math.random()*FIXED_HEIGHT; }
+
+  const base = { x,y,vx:0,vy:0,radius:14,hp:10,maxHp:10,speed:1,type,isBoss:false,shootCooldown:0,explodeTimer:0 };
+  const t = timeElapsed / 1000;
+
+  switch(type){
+    case 'basic': base.radius=12; base.hp = 6 + t*0.4; base.maxHp = base.hp; base.speed = 0.9 + t*0.008; base.color='#9aa'; break;
+    case 'stalker': base.radius=14; base.hp = 8 + t*0.5; base.maxHp = base.hp; base.speed = 1.0 + t*0.01; base.color='#66a'; break;
+    case 'runner': base.radius=11; base.hp = 4 + t*0.35; base.maxHp = base.hp; base.speed = 1.7 + t*0.015; base.color='#e66'; break;
+    case 'swarmer': base.radius=8; base.hp = 3 + t*0.25; base.maxHp = base.hp; base.speed = 1.5 + t*0.015; base.color='#ffb'; break;
+    case 'brute': base.radius=24; base.hp = 40 + t*1.8; base.maxHp = base.hp; base.speed = 0.7 + t*0.006; base.color='#6b6'; break;
+    case 'shooter': base.radius=14; base.hp = 10 + t*0.6; base.maxHp = base.hp; base.speed = 0.9 + t*0.006; base.color='#f6a'; base.shootCooldown=2000; break;
+    case 'exploder': base.radius=13; base.hp = 6 + t*0.4; base.maxHp = base.hp; base.speed = 1.5 + t*0.01; base.color='#f90'; base.explodeTimer=0; break;
+    case 'ghost': base.radius=13; base.hp = 7 + t*0.45; base.maxHp = base.hp; base.speed = 1.1 + t*0.008; base.color='#cfc'; base.opacity=0.5; base.phaseTimer=0; break;
+    case 'serpent': base.radius=13; base.hp = 9 + t*0.5; base.maxHp = base.hp; base.speed = 1.2 + t*0.008; base.color='#0ff'; base.waveOffset=Math.random()*Math.PI*2; break;
+    case 'boss': base.radius=44; base.hp = 220 + t*8; base.maxHp = base.hp; base.speed = 0.8 + t*0.01; base.color='#f0f'; base.isBoss=true; base.shootCooldown=1500; break;
+  }
+  return base;
+}
+
+function spawnEnemyProjectile(x,y,vx,vy,radius=5,damage=5){ enemyProjectiles.push({x,y,vx,vy,radius,damage}); }
+
+function continuousSpawn(dt){
+  timeElapsed += dt;
+  enemySpawnTimer += dt;
+  bossTimer += dt;
+
+  const spawnInterval = Math.max(700, 1800 - timeElapsed*0.08);
+  if (enemySpawnTimer >= spawnInterval){
+    enemySpawnTimer = 0;
+    if (enemies.length < MAX_ENEMIES_ON_SCREEN){
+      let pool = ['basic'];
+      if (timeElapsed > 12000) pool.push('stalker');
+      if (timeElapsed > 22000) pool.push('runner');
+      if (timeElapsed > 35000) pool.push('swarmer');
+      if (timeElapsed > 50000) pool.push('exploder','brute');
+      if (timeElapsed > 80000) pool.push('ghost','shooter');
+      if (timeElapsed > 120000) pool.push('serpent');
+
+      const count = Math.min(3, 1 + Math.floor(timeElapsed/45000));
+      for (let i=0;i<count && enemies.length < MAX_ENEMIES_ON_SCREEN;i++){
+        const type = pool[Math.floor(Math.random()*pool.length)];
+        const e = spawnEnemy(type);
+        const px = player.x, py = player.y;
+        if (Math.hypot(e.x - px, e.y - py) < 160){
+          if (e.x < FIXED_WIDTH/2) e.x = -60; else e.x = FIXED_WIDTH + 60;
+        }
+        enemies.push(e);
+      }
+    }
+  }
+
+  if (bossTimer >= 90000){
+    bossTimer = 0;
+    if (enemies.length < MAX_ENEMIES_ON_SCREEN - 1) enemies.push(spawnEnemy('boss'));
+  }
+}
+
+/* ===================== Weapons & projectiles ===================== */
+let playerProjectiles = [], missiles = [], drones = [], lightningArcs = [], flames = [], minions = [], explosions = [];
+
+function getNearestEnemy(){ if (!enemies.length) return null; let best = enemies[0], bd = distance(player.x,player.y,best.x,best.y); for (const e of enemies){ const d = distance(player.x,player.y,e.x,e.y); if (d < bd){ bd = d; best = e; } } return best; }
+function applyDamage(e, baseDamage){ let dmg = baseDamage; if (Math.random() < player.critChance) dmg *= player.critMultiplier; e.hp -= dmg; }
+function spawnExplosion(x,y,radius,damage){ explosions.push({x,y,radius,damage,life:200}); for (const e of enemies) if (distance(x,y,e.x,e.y) < radius + e.radius) applyDamage(e, damage); }
+
+function addWeapon(type){
+  const w = {type, cooldown:0};
+  switch(type){
+    case 'bullet': w.baseCooldown = 260; break;
+    case 'shotgun': w.baseCooldown = 650; break;
+    case 'laser': w.baseCooldown = 900; w.duration=120; w.active=false; w.activeTime=0; break;
+    case 'missile': w.baseCooldown = 850; break;
+    case 'drone': w.baseCooldown = 0; w.droneCount = 2; initDrones(w.droneCount); break;
+    case 'lightning': w.baseCooldown = 900; w.chains = 3; break;
+    case 'flame': w.baseCooldown = 120; break;
+    case 'minion': w.baseCooldown = 0; w.minionCount = 2; initMinions(w.minionCount); break;
+  }
+  player.weapons.push(w);
+}
+
+function initDrones(count){ drones = []; for (let i=0;i<count;i++) drones.push({angle:(i/count)*Math.PI*2, dist:40, fireCooldown:0}); }
+function initMinions(count){ minions = []; for (let i=0;i<count;i++) minions.push({x:player.x,y:player.y,speed:2.8,damage:3}); }
+
+function fireBulletGun(target){
+  if (!target) return;
+  const dx = target.x - player.x, dy = target.y - player.y;
+  const angle = Math.atan2(dy,dx);
+  const speed = player.bulletSpeed, baseDamage = player.bulletDamage;
+  playerProjectiles.push({x:player.x,y:player.y,vx:Math.cos(angle)*speed,vy:Math.sin(angle)*speed,radius:4,damage:baseDamage,pierce:player.pierce,explosive:player.explosiveBullets,life:2000});
+}
+
+function fireShotgun(target){
+  if (!target) return;
+  const dx = target.x - player.x, dy = target.y - player.y;
+  const angle = Math.atan2(dy,dx);
+  const pellets = 7, spread = 0.6, speed = player.bulletSpeed*0.9, dmg = player.bulletDamage*0.7;
+  for (let i=0;i<pellets;i++){
+    const t = (i/(pellets-1)-0.5)*spread;
+    const a = angle + t;
+    playerProjectiles.push({x:player.x,y:player.y,vx:Math.cos(a)*speed,vy:Math.sin(a)*speed,radius:4,damage:dmg,pierce:0,explosive:false,life:600});
+  }
+}
+
+function fireLaser(w,target){
+  if (!target) return;
+  const dx = target.x - player.x, dy = target.y - player.y;
+  const angle = Math.atan2(dy,dx);
+  w.active = true; w.activeTime = w.duration; w.lastAngle = angle;
+  const range = 420;
+  for (const e of enemies){
+    const ex = e.x - player.x, ey = e.y - player.y;
+    const proj = ex*Math.cos(angle) + ey*Math.sin(angle);
+    if (proj < 0 || proj > range) continue;
+    const px = player.x + Math.cos(angle)*proj, py = player.y + Math.sin(angle)*proj;
+    const distToLine = distance(px,py,e.x,e.y);
+    if (distToLine < e.radius + 8) applyDamage(e, player.bulletDamage*0.6);
+  }
+}
+
+function fireMissile(target){ if (!target) return; missiles.push({x:player.x,y:player.y,speed:4.0,target,radius:6,damage:player.bulletDamage*2.5}); }
+function fireLightning(w){
+  if (!enemies.length) return;
+  let current = enemies[Math.floor(Math.random()*enemies.length)];
+  const visited = new Set(); let chains = w.chains;
+  while(current && chains>0){
+    visited.add(current);
+    applyDamage(current, player.bulletDamage*1.2);
+    let best=null,bd=Infinity;
+    for (const e of enemies){ if (visited.has(e)) continue; const d = distance(current.x,current.y,e.x,e.y); if (d < bd && d < 220){ bd=d; best=e; } }
+    lightningArcs.push({x1:current.x,y1:current.y,x2:best?best.x:current.x,y2:best?best.y:current.y,life:120});
+    current = best; chains--;
+  }
+}
+function fireFlame(){
+  const target = getNearestEnemy(); if (!target) return;
+  const dx = target.x - player.x, dy = target.y - player.y;
+  const angle = Math.atan2(dy,dx), coneAngle = 0.7, range = 130, dps = player.bulletDamage*0.5;
+  flames.push({angle,range,life:120});
+  for (const e of enemies){
+    const ex = e.x - player.x, ey = e.y - player.y; const distE = Math.hypot(ex,ey);
+    if (distE > range) continue;
+    const angToE = Math.atan2(ey,ex); let diff = Math.abs(angToE - angle); diff = Math.min(diff, Math.abs(diff - Math.PI*2));
+    if (diff < coneAngle/2) applyDamage(e, dps * (120/1000));
+  }
+}
+
+function updateDrones(dt){
+  if (!drones.length) return;
+  const dts = dt/16.67, speed = 0.03 * dts;
+  const target = getNearestEnemy();
+  for (const d of drones){
+    d.angle += speed;
+    d.x = player.x + Math.cos(d.angle)*d.dist;
+    d.y = player.y + Math.sin(d.angle)*d.dist;
+    d.fireCooldown -= dt;
+    if (target && d.fireCooldown <= 0){
+      d.fireCooldown = 650;
+      const dx = target.x - d.x, dy = target.y - d.y; const dist = Math.hypot(dx,dy)||1;
+      const vx = dx/dist * (player.bulletSpeed-1), vy = dy/dist * (player.bulletSpeed-1);
+      playerProjectiles.push({x:d.x,y:d.y,vx,vy,radius:3,damage:player.bulletDamage*0.7,pierce:0,explosive:false,life:900});
+    }
+  }
+}
+function updateMinions(dt){
+  if (!minions.length) return;
+  const dts = dt/16.67;
+  for (const m of minions){
+    const target = getNearestEnemy();
+    if (target){
+      const dx = target.x - m.x, dy = target.y - m.y; const dist = Math.hypot(dx,dy)||1;
+      m.x += (dx/dist) * m.speed * dts; m.y += (dy/dist) * m.speed * dts;
+      if (distance(m.x,m.y,target.x,target.y) < target.radius + 6) applyDamage(target, m.damage);
+    } else {
+      const dx = player.x - m.x, dy = player.y - m.y; const dist = Math.hypot(dx,dy)||1;
+      m.x += (dx/dist) * m.speed * 0.4 * dts; m.y += (dy/dist) * m.speed * 0.4 * dts;
+    }
+  }
+}
+function updateMissiles(dt){
+  const dts = dt/16.67;
+  for (const m of missiles){
+    if (!m.target || m.target.hp <= 0) m.target = getNearestEnemy();
+    if (!m.target) continue;
+    const dx = m.target.x - m.x, dy = m.target.y - m.y; const dist = Math.hypot(dx,dy)||1;
+    const vx = dx/dist * m.speed, vy = dy/dist * m.speed;
+    m.x += vx * dts; m.y += vy * dts;
+    if (distance(m.x,m.y,m.target.x,m.target.y) < m.target.radius + m.radius){ spawnExplosion(m.x,m.y,60,m.damage); m.dead = true; }
+    if (m.x < -50 || m.x > FIXED_WIDTH+50 || m.y < -50 || m.y > FIXED_HEIGHT+50) m.dead = true;
+  }
+  missiles = missiles.filter(m => !m.dead);
+}
+function updatePlayerProjectiles(dt){
+  const dts = dt/16.67;
+  for (const p of playerProjectiles){
+    p.x += p.vx * dts; p.y += p.vy * dts; p.life -= dt;
+    for (const e of enemies){
+      if (distance(p.x,p.y,e.x,e.y) < p.radius + e.radius){
+        applyDamage(e, p.damage);
+        if (p.explosive){ spawnExplosion(p.x,p.y,50,p.damage*1.2); p.life = 0; break; }
+        if (p.pierce > 0) p.pierce--; else p.life = 0;
+        break;
+      }
+    }
+    if (p.x < -50 || p.x > FIXED_WIDTH+50 || p.y < -50 || p.y > FIXED_HEIGHT+50) p.life = 0;
+  }
+  playerProjectiles = playerProjectiles.filter(p => p.life > 0);
+}
+function updateExplosions(dt){ for (const ex of explosions) ex.life -= dt; explosions = explosions.filter(ex => ex.life > 0); }
+function updateLightning(dt){ for (const a of lightningArcs) a.life -= dt; lightningArcs = lightningArcs.filter(a => a.life > 0); }
+function updateFlames(dt){ for (const f of flames) f.life -= dt; flames = flames.filter(f => f.life > 0); }
+
+function updateWeapons(dt){
+  const target = getNearestEnemy();
+  for (const w of player.weapons){
+    w.cooldown -= dt;
+    const baseCd = Math.max(80, (w.baseCooldown || 400) - player.fireRateBonus);
+    if (w.type === 'bullet' && target && w.cooldown <= 0){ w.cooldown = baseCd; fireBulletGun(target); }
+    if (w.type === 'shotgun' && target && w.cooldown <= 0){ w.cooldown = baseCd; fireShotgun(target); }
+    if (w.type === 'laser'){ if (target && w.cooldown <= 0){ w.cooldown = baseCd; fireLaser(w,target); } if (w.active){ w.activeTime -= dt; if (w.activeTime <= 0) w.active = false; } }
+    if (w.type === 'missile' && target && w.cooldown <= 0){ w.cooldown = baseCd; fireMissile(target); }
+    if (w.type === 'lightning' && w.cooldown <= 0){ w.cooldown = baseCd; fireLightning(w); }
+    if (w.type === 'flame' && w.cooldown <= 0){ w.cooldown = baseCd; fireFlame(); }
+  }
+  updateDrones(dt); updateMinions(dt); updateMissiles(dt); updatePlayerProjectiles(dt); updateExplosions(dt); updateLightning(dt); updateFlames(dt);
+}
+
+/* ===================== Enemy update ===================== */
+function updateEnemies(dt){
+  const dts = dt/16.67;
+  for (const e of enemies){
+    const dx = player.x - e.x, dy = player.y - e.y; const dist = Math.hypot(dx,dy)||1;
+    let targetVX = (dx/dist) * e.speed, targetVY = (dy/dist) * e.speed;
+    if (e.type === 'stalker' && dist < 220){ targetVX *= 1.6; targetVY *= 1.6; }
+    if (e.type === 'runner' && dist > 380){ targetVX *= 1.25; targetVY *= 1.25; }
+    if (e.type === 'ghost'){ e.phaseTimer += dt; const flicker = (Math.sin(e.phaseTimer/400)+1)/2; e.opacity = 0.35 + flicker*0.45; }
+    if (e.type === 'serpent'){ const angle = Math.atan2(dy,dx) + Math.sin((timeElapsed/400) + e.waveOffset) * 0.8; targetVX = Math.cos(angle) * e.speed; targetVY = Math.sin(angle) * e.speed; }
+    if (e.type === 'shooter' || e.isBoss){
+      const desiredDist = e.isBoss ? 260 : 220;
+      if (dist < desiredDist){ targetVX = -(dx/dist) * e.speed; targetVY = -(dy/dist) * e.speed; }
+      else if (dist > desiredDist + 80){ targetVX = (dx/dist) * e.speed; targetVY = (dy/dist) * e.speed; }
+      else { targetVX *= 0.2; targetVY *= 0.2; }
+      e.shootCooldown -= dt;
+      if (e.shootCooldown <= 0){
+        e.shootCooldown = e.isBoss ? 900 : 1600;
+        const sx = e.x, sy = e.y, adx = player.x - sx, ady = player.y - sy, ad = Math.hypot(adx,ady)||1, spd = e.isBoss ? 3.0 : 2.4;
+        if (e.isBoss){
+          const baseAngle = Math.atan2(ady,adx), spread = 0.3;
+          for (let i=-1;i<=1;i++){ const ang = baseAngle + i*spread; spawnEnemyProjectile(sx,sy,Math.cos(ang)*spd,Math.sin(ang)*spd,6,8); }
+        } else spawnEnemyProjectile(sx,sy,(adx/ad)*spd,(ady/ad)*spd,5,6);
+      }
+    }
+    if (e.type === 'exploder'){
+      e.explodeTimer += dt;
+      if (dist < e.radius + player.radius + 10 || e.explodeTimer > 6000){
+        const explosionRadius = 60;
+        if (distance(player.x,player.y,e.x,e.y) < explosionRadius + player.radius) player.hp -= 18;
+        spawnXP(e.x,e.y,12 + Math.floor(timeElapsed/1000));
+        e.hp = 0;
+        continue;
+      }
+    }
+    e.x += targetVX * dts; e.y += targetVY * dts;
+
+    const colDist = distance(player.x,player.y,e.x,e.y);
+    const overlap = (player.radius + e.radius) - colDist;
+    if (overlap > 0){
+      const nx = (e.x - player.x) / (colDist || 1), ny = (e.y - player.y) / (colDist || 1);
+      const pushAmount = overlap * 0.5;
+      player.x -= nx * pushAmount * 0.4; player.y -= ny * pushAmount * 0.4;
+      e.x += nx * pushAmount * 0.6; e.y += ny * pushAmount * 0.6;
+      let dmg = 0.03 * dt; if (e.type === 'brute' || e.isBoss) dmg *= 2; if (e.type === 'swarmer') dmg *= 0.6; player.hp -= dmg;
+    }
+  }
+
+  player.x = Math.max(player.radius, Math.min(FIXED_WIDTH - player.radius, player.x));
+  player.y = Math.max(player.radius, Math.min(FIXED_HEIGHT - player.radius, player.y));
+
+  const newEnemies = [];
+  for (const e of enemies){
+    if (e.hp <= 0){
+      const xpBase = e.isBoss ? 40 : 6;
+      spawnXP(e.x,e.y,xpBase + Math.floor(timeElapsed/1000));
+      player.score += e.isBoss ? 200 : 10;
+      if (Math.random() < 0.15) spawnHeal(e.x,e.y); // 15% chance to drop a heal
+    } else newEnemies.push(e);
+  }
+  enemies = newEnemies;
+}
+
+/* ===================== Enemy projectiles ===================== */
+function updateEnemyProjectiles(dt){
+  const dts = dt/16.67;
+  for (const p of enemyProjectiles){
+    p.x += p.vx * dts; p.y += p.vy * dts;
+    if (distance(p.x,p.y,player.x,player.y) < player.radius + p.radius){ player.hp -= p.damage; p.dead = true; }
+    if (p.x < -50 || p.x > FIXED_WIDTH+50 || p.y < -50 || p.y > FIXED_HEIGHT+50) p.dead = true;
+  }
+  enemyProjectiles = enemyProjectiles.filter(p => !p.dead);
+}
+
+/* ===================== Player update ===================== */
+function updatePlayer(dt){
+  let vx = 0, vy = 0;
+  if (keys['w'] || keys['ArrowUp']) vy -= 1;
+  if (keys['s'] || keys['ArrowDown']) vy += 1;
+  if (keys['a'] || keys['ArrowLeft']) vx -= 1;
+  if (keys['d'] || keys['ArrowRight']) vx += 1;
+  const len = Math.hypot(vx,vy);
+  if (len > 0){ vx /= len; vy /= len; player.x += vx * player.speed; player.y += vy * player.speed; }
+  player.x = Math.max(player.radius, Math.min(FIXED_WIDTH - player.radius, player.x));
+  player.y = Math.max(player.radius, Math.min(FIXED_HEIGHT - player.radius, player.y));
+}
+
+/* ===================== Drawing ===================== */
+function drawPlayer(){ drawCircle(player.x,player.y,player.radius,'#4af'); }
+function drawXPOrbs(){ for (const o of xpOrbs) drawCircle(o.x,o.y,o.radius,'#7ff', o.alpha); }
+function drawHealItems(){
+  for (const h of healItems){
+    const p = worldToScreen(h.x,h.y);
+    ctx.globalAlpha = h.alpha;
+    ctx.fillStyle = '#b00';
+    ctx.beginPath(); ctx.arc(p.x,p.y,h.radius*scale,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2*scale;
+    ctx.beginPath(); ctx.moveTo(p.x - h.radius/2, p.y); ctx.lineTo(p.x + h.radius/2, p.y);
+    ctx.moveTo(p.x, p.y - h.radius/2); ctx.lineTo(p.x, p.y + h.radius/2);
+    ctx.stroke(); ctx.globalAlpha = 1;
+  }
+}
+function drawEnemies(){
+  for (const e of enemies){
+    if (e.type === 'ghost'){
+      const p = worldToScreen(e.x,e.y);
+      ctx.beginPath(); ctx.arc(p.x,p.y,e.radius*scale,0,Math.PI*2);
+      ctx.fillStyle = `rgba(200,200,200,${e.opacity||0.5})`; ctx.fill();
+    } else {
+      drawCircle(e.x,e.y,e.radius,e.color||'#f00');
+    }
+    if (e.isBoss){
+      const p = worldToScreen(e.x,e.y);
+      ctx.beginPath(); ctx.arc(p.x,p.y,(e.radius+6)*scale,0,Math.PI*2);
+      ctx.strokeStyle = '#f0f'; ctx.lineWidth = 2*scale; ctx.stroke();
+    }
+  }
+}
+function drawEnemyProjectiles(){ for (const p of enemyProjectiles) drawCircle(p.x,p.y,p.radius,'#f88'); }
+function drawPlayerProjectiles(){ for (const p of playerProjectiles) drawCircle(p.x,p.y,p.radius,'#ff0'); }
+function drawMissiles(){ for (const m of missiles) drawCircle(m.x,m.y,m.radius,'#ffa500'); }
+function drawDrones(){ for (const d of drones) if (d.x !== undefined) drawCircle(d.x,d.y,6,'#0ff'); }
+function drawMinions(){ for (const m of minions) drawCircle(m.x,m.y,7,'#8f8'); }
+function drawExplosions(){
+  for (const ex of explosions){
+    const alpha = ex.life/200; const p = worldToScreen(ex.x,ex.y); const r = ex.radius*scale;
+    const g = ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,r);
+    g.addColorStop(0,`rgba(255,255,200,${alpha})`);
+    g.addColorStop(0.4,`rgba(255,120,40,${alpha*0.8})`);
+    g.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x,p.y,r,0,Math.PI*2); ctx.fill();
+  }
+}
+function drawLightning(){ for (const a of lightningArcs){ const alpha = a.life/120; drawLine(a.x1,a.y1,a.x2,a.y2,3,`rgba(150,200,255,${alpha})`); } }
+function drawFlames(){
+  for (const f of flames){
+    const angle = f.angle, range = f.range, w = 0.8;
+    const p1 = worldToScreen(player.x,player.y);
+    const p2 = worldToScreen(player.x + Math.cos(angle - w/2)*range, player.y + Math.sin(angle - w/2)*range);
+    const p3 = worldToScreen(player.x + Math.cos(angle + w/2)*range, player.y + Math.sin(angle + w/2)*range);
+    ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y); ctx.lineTo(p3.x,p3.y); ctx.closePath();
+    ctx.fillStyle = 'rgba(255,140,0,0.28)'; ctx.fill();
+  }
+}
+function drawUI(){
+  ctx.fillStyle = '#fff'; ctx.font = `${18*scale}px sans-serif`; ctx.textBaseline = 'top';
+  ctx.fillText(`HP: ${Math.max(0,player.hp).toFixed(0)} / ${player.maxHp}`, offsetX + 20, offsetY + 20);
+  ctx.fillText(`XP: ${player.xp} / ${player.xpToLevel}`, offsetX + 20, offsetY + 45);
+  ctx.fillText(`Level: ${player.level}`, offsetX + 20, offsetY + 70);
+  ctx.fillText(`Time: ${Math.floor(timeElapsed/1000)}s`, offsetX + 20, offsetY + 95);
+  ctx.fillText(`Score: ${player.score}`, offsetX + 20, offsetY + 120);
+  if (gameOver){
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = `${40*scale}px sans-serif`;
+    ctx.fillText('GAME OVER', canvas.width/2, canvas.height/2 - 40*scale);
+    ctx.font = `${22*scale}px sans-serif`;
+    ctx.fillText(`Time: ${Math.floor(timeElapsed/1000)}s`, canvas.width/2, canvas.height/2);
+    ctx.fillText(`Score: ${player.score}`, canvas.width/2, canvas.height/2 + 30*scale);
+    ctx.fillText('Refresh page to play again', canvas.width/2, canvas.height/2 + 70*scale);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  }
+}
+
+/* ===================== Main loop ===================== */
+function updateGame(dt){
+  if (gameOver) return;
+  if (gamePaused) return;
+
+  continuousSpawn(dt);
+  updatePlayer(dt);
+  updateWeapons(dt);
+  updateEnemies(dt);
+  updateEnemyProjectiles(dt);
+  updateXP(dt);
+  updateHealItems(dt);
+  checkLevelUp();
+
+  if (player.hp <= 0) gameOver = true;
+}
+
+let lastTime = performance.now();
+const FRAME_TIME = 1000 / 45;
+
+function gameLoop(now){
+  const dt = now - lastTime;
+  if (dt >= FRAME_TIME){
+    lastTime = now;
+    updateGame(dt);
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    drawXPOrbs();
+    drawHealItems();
+    drawEnemies();
+    drawEnemyProjectiles();
+    drawPlayerProjectiles();
+    drawMissiles();
+    drawExplosions();
+    drawLightning();
+    drawFlames();
+    drawDrones();
+    drawMinions();
+    drawPlayer();
+    drawUI();
+  }
+  requestAnimationFrame(gameLoop);
+}
+
+/* ===================== Init ===================== */
+addWeapon('bullet'); // start with basic gun
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>

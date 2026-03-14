@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Retro Wave Survival</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'Courier New', monospace;
+            color: #0f0;
+        }
+        
+        canvas {
+            border: 2px solid #0f0;
+            background: #001100;
+        }
+        
+        .ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            font-size: 18px;
+            text-shadow: 0 0 10px #0f0;
+        }
+        
+        .game-over {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            font-size: 24px;
+            background: rgba(0, 0, 0, 0.8);
+            padding: 20px;
+            border: 2px solid #0f0;
+            display: none;
+        }
+        
+        button {
+            background: #001100;
+            color: #0f0;
+            border: 2px solid #0f0;
+            padding: 10px 20px;
+            font-family: 'Courier New', monospace;
+            font-size: 16px;
+            cursor: pointer;
+            margin-top: 10px;
+        }
+        
+        button:hover {
+            background: #003300;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas" width="800" height="600"></canvas>
+    <div class="ui">
+        <div>Wave: <span id="wave">1</span></div>
+        <div>Score: <span id="score">0</span></div>
+        <div>Health: <span id="health">100</span></div>
+        <div>Enemies: <span id="enemies">0</span></div>
+    </div>
+    <div class="game-over" id="gameOver">
+        <h2>GAME OVER</h2>
+        <p>Final Score: <span id="finalScore">0</span></p>
+        <p>Waves Survived: <span id="finalWave">0</span></p>
+        <button onclick="location.reload()">Play Again</button>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        
+        // Game state
+        let gameRunning = true;
+        let wave = 1;
+        let score = 0;
+        let enemiesRemaining = 0;
+        let waveStartTime = 0;
+        let waveComplete = false;
+        let nextWaveTimer = 0;
+        
+        // Player
+        const player = {
+            x: canvas.width / 2,
+            y: canvas.height / 2,
+            size: 8,
+            speed: 3,
+            health: 100,
+            maxHealth: 100,
+            weapon: 'pistol'
+        };
+        
+        // Weapon stats
+        const weapons = {
+            pistol: { cooldown: 300, bullets: 1, spread: 0, damage: 1, color: '#ffff00', pierce: 0, explosive: false, knockback: 0 },
+            machinegun: { cooldown: 100, bullets: 1, spread: 0, damage: 1, color: '#ff8800', pierce: 0, explosive: false, knockback: 0 },
+            shotgun: { cooldown: 600, bullets: 5, spread: 0.3, damage: 1, color: '#ffaa00', pierce: 0, explosive: false, knockback: 0 },
+            sniper: { cooldown: 800, bullets: 1, spread: 0, damage: 999, color: '#00ffff', pierce: 0, explosive: false, knockback: 0 },
+            rpg: { cooldown: 1200, bullets: 1, spread: 0, damage: 2, color: '#ff3333', pierce: 0, explosive: true, knockback: 0 },
+            handcannon: { cooldown: 700, bullets: 1, spread: 0, damage: 4, color: '#ffff33', pierce: 3, explosive: false, knockback: 150 },
+            laser: { cooldown: 50, bullets: 1, spread: 0, damage: 0.5, color: '#00ff88', pierce: 999, explosive: false, knockback: 0 }
+        };
+        
+        // Weapon drop rates (lower = more rare)
+        const weaponRarity = {
+            sniper: 0.15,
+            shotgun: 0.20,
+            rpg: 0.20,
+            machinegun: 0.20,
+            handcannon: 0.20,
+            laser: 0.05
+        };
+        
+        // Arrays for game objects
+        let bullets = [];
+        let enemies = [];
+        let particles = [];
+        let pickups = [];
+        let explosions = [];
+        
+        // Input handling
+        const keys = {};
+        let mouseX = 0;
+        let mouseY = 0;
+        let shooting = false;
+        let lastShotTime = 0;
+        
+        // Event listeners
+        document.addEventListener('keydown', (e) => keys[e.key.toLowerCase()] = true);
+        document.addEventListener('keyup', (e) => keys[e.key.toLowerCase()] = false);
+        document.addEventListener('mousemove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            mouseX = e.clientX - rect.left;
+            mouseY = e.clientY - rect.top;
+        });
+        document.addEventListener('mousedown', () => shooting = true);
+        document.addEventListener('mouseup', () => shooting = false);
+        
+        // Bullet class
+        class Bullet {
+            constructor(x, y, targetX, targetY, weapon) {
+                this.x = x;
+                this.y = y;
+                this.size = weapon === 'sniper' ? 4 : (weapon === 'handcannon' ? 6 : (weapon === 'rpg' ? 5 : 3));
+                this.speed = weapon === 'sniper' ? 12 : (weapon === 'rpg' ? 6 : (weapon === 'handcannon' ? 10 : 8));
+                this.damage = weapons[weapon].damage;
+                this.color = weapons[weapon].color;
+                this.pierce = weapons[weapon].pierce;
+                this.explosive = weapons[weapon].explosive;
+                this.knockback = weapons[weapon].knockback;
+                this.hitCount = 0;
+                const angle = Math.atan2(targetY - y, targetX - x);
+                this.vx = Math.cos(angle) * this.speed;
+                this.vy = Math.sin(angle) * this.speed;
+            }
+            
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                return this.x < 0 || this.x > canvas.width || this.y < 0 || this.y > canvas.height;
+            }
+            
+            draw() {
+                ctx.fillStyle = this.color;
+                if (this.explosive) {
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                    ctx.fill();
+                } else {
+                    ctx.fillRect(this.x - this.size/2, this.y - this.size/2, this.size, this.size);
+                }
+            }
+        }
+        
+        // Enemy class
+        class Enemy {
+            constructor(x, y, type = 'basic') {
+                this.x = x;
+                this.y = y;
+                this.type = type;
+                
+                // Define enemy types with stats
+                const types = {
+                    basic: { size: 8, speed: 1.5, health: 1, color: '#ff0000' },
+                    fast: { size: 6, speed: 2, health: 1, color: '#ff8800' },
+                    tank: { size: 12, speed: 1, health: 3, color: '#cc0000' },
+                    speedy: { size: 7, speed: 3, health: 2, color: '#ffaa00' },
+                    armored: { size: 10, speed: 1.2, health: 5, color: '#aa0000' },
+                    swarm: { size: 5, speed: 2.5, health: 1, color: '#ff6600' },
+                    brute: { size: 14, speed: 0.8, health: 8, color: '#990000' },
+                    boss: { size: 20, speed: 1, health: 10, color: '#ff0000' }
+                };
+                
+                const stats = types[type] || types.basic;
+                this.size = stats.size;
+                this.speed = stats.speed;
+                this.health = stats.health;
+                this.maxHealth = this.health;
+                this.color = stats.color;
+                this.lastDamageTime = 0;
+                this.knockbackX = 0;
+                this.knockbackY = 0;
+            }
+            
+            update() {
+                // Apply knockback
+                if (this.knockbackX !== 0 || this.knockbackY !== 0) {
+                    this.x += this.knockbackX;
+                    this.y += this.knockbackY;
+                    this.knockbackX *= 0.9;
+                    this.knockbackY *= 0.9;
+                    if (Math.abs(this.knockbackX) < 0.1) this.knockbackX = 0;
+                    if (Math.abs(this.knockbackY) < 0.1) this.knockbackY = 0;
+                }
+                
+                const dx = player.x - this.x;
+                const dy = player.y - this.y;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+                
+                if (distance > 0) {
+                    this.x += (dx / distance) * this.speed;
+                    this.y += (dy / distance) * this.speed;
+                }
+                
+                // Check collision with player
+                if (distance < this.size + player.size && Date.now() - this.lastDamageTime > 1000) {
+                    const damageValues = { basic: 10, fast: 10, tank: 15, speedy: 12, armored: 18, swarm: 8, brute: 20, boss: 25 };
+                    player.health -= damageValues[this.type] || 10;
+                    this.lastDamageTime = Date.now();
+                    
+                    // Create damage particles
+                    for (let i = 0; i < 5; i++) {
+                        particles.push(new Particle(player.x, player.y, '#ff0000'));
+                    }
+                }
+            }
+            
+            draw() {
+                ctx.fillStyle = this.color;
+                ctx.fillRect(this.x - this.size/2, this.y - this.size/2, this.size, this.size);
+                
+                // Health bar for enemies with more than 1 health
+                if (this.maxHealth > 1 && this.health < this.maxHealth) {
+                    const barWidth = this.size * 2;
+                    const barHeight = 4;
+                    ctx.fillStyle = '#333';
+                    ctx.fillRect(this.x - barWidth/2, this.y - this.size/2 - 10, barWidth, barHeight);
+                    ctx.fillStyle = '#ff0000';
+                    ctx.fillRect(this.x - barWidth/2, this.y - this.size/2 - 10, 
+                        (this.health / this.maxHealth) * barWidth, barHeight);
+                }
+            }
+        }
+        
+        // Particle class for effects
+        class Particle {
+            constructor(x, y, color) {
+                this.x = x;
+                this.y = y;
+                this.vx = (Math.random() - 0.5) * 6;
+                this.vy = (Math.random() - 0.5) * 6;
+                this.life = 30;
+                this.maxLife = 30;
+                this.color = color;
+            }
+            
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.life--;
+                return this.life <= 0;
+            }
+            
+            draw() {
+                ctx.fillStyle = this.color;
+                ctx.globalAlpha = this.life / this.maxLife;
+                ctx.fillRect(this.x - 1, this.y - 1, 2, 2);
+                ctx.globalAlpha = 1;
+            }
+        }
+        
+        // Pickup class
+        class Pickup {
+            constructor(x, y, type) {
+                this.x = x;
+                this.y = y;
+                this.type = type;
+                this.size = 10;
+                this.lifetime = 10000; // 10 seconds
+                this.spawnTime = Date.now();
+                
+                const colors = {
+                    machinegun: '#ff8800',
+                    shotgun: '#ffaa00',
+                    sniper: '#00ffff',
+                    rpg: '#ff3333',
+                    handcannon: '#ffff33',
+                    laser: '#00ff88'
+                };
+                this.color = colors[type] || '#ffffff';
+            }
+            
+            update() {
+                // Check if player picks it up
+                const dx = player.x - this.x;
+                const dy = player.y - this.y;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+                
+                if (distance < this.size + player.size) {
+                    player.weapon = this.type;
+                    return true; // Picked up
+                }
+                
+                // Check if expired
+                return Date.now() - this.spawnTime > this.lifetime;
+            }
+            
+            draw() {
+                // Pulsing effect
+                const pulse = Math.sin(Date.now() / 200) * 0.3 + 0.7;
+                ctx.fillStyle = this.color;
+                ctx.globalAlpha = pulse;
+                ctx.fillRect(this.x - this.size/2, this.y - this.size/2, this.size, this.size);
+                
+                // Border
+                ctx.strokeStyle = this.color;
+                ctx.lineWidth = 2;
+                ctx.strokeRect(this.x - this.size/2 - 2, this.y - this.size/2 - 2, this.size + 4, this.size + 4);
+                ctx.globalAlpha = 1;
+            }
+        }
+        
+        // Explosion class
+        class Explosion {
+            constructor(x, y, radius = 50) {
+                this.x = x;
+                this.y = y;
+                this.radius = radius;
+                this.maxRadius = radius;
+                this.life = 20;
+                this.maxLife = 20;
+            }
+            
+            update() {
+                this.life--;
+                this.radius = this.maxRadius * (this.life / this.maxLife);
+                return this.life <= 0;
+            }
+            
+            draw() {
+                ctx.strokeStyle = '#ff8800';
+                ctx.globalAlpha = this.life / this.maxLife;
+                ctx.lineWidth = 3;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.globalAlpha = 1;
+            }
+        }
+        
+        function spawnWave() {
+            enemiesRemaining = Math.floor(8 + wave * 3);
+            waveComplete = false;
+            
+            // Enemy type chances based on wave
+            const swarmChance = wave > 1 ? 0.2 : 0;
+            const fastChance = wave > 2 ? 0.2 : 0;
+            const tankChance = wave > 3 ? 0.15 : 0;
+            const speedyChance = wave > 4 ? 0.15 : 0;
+            const armoredChance = wave > 6 ? 0.1 : 0;
+            const bruteChance = wave > 8 ? 0.08 : 0;
+            const bossChance = wave > 5 ? 0.05 : 0;
+            
+            for (let i = 0; i < enemiesRemaining; i++) {
+                // Spawn enemies from edges
+                let x, y;
+                const side = Math.floor(Math.random() * 4);
+                switch(side) {
+                    case 0: x = Math.random() * canvas.width; y = -20; break;
+                    case 1: x = canvas.width + 20; y = Math.random() * canvas.height; break;
+                    case 2: x = Math.random() * canvas.width; y = canvas.height + 20; break;
+                    case 3: x = -20; y = Math.random() * canvas.height; break;
+                }
+                
+                // Determine enemy type
+                let type = 'basic';
+                const rand = Math.random();
+                let cumulative = 0;
+                
+                if (rand < (cumulative += bossChance)) type = 'boss';
+                else if (rand < (cumulative += bruteChance)) type = 'brute';
+                else if (rand < (cumulative += armoredChance)) type = 'armored';
+                else if (rand < (cumulative += speedyChance)) type = 'speedy';
+                else if (rand < (cumulative += tankChance)) type = 'tank';
+                else if (rand < (cumulative += fastChance)) type = 'fast';
+                else if (rand < (cumulative += swarmChance)) type = 'swarm';
+                
+                enemies.push(new Enemy(x, y, type));
+            }
+            
+            waveStartTime = Date.now();
+        }
+        
+        function updatePlayer() {
+            if (keys['w'] || keys['arrowup']) player.y -= player.speed;
+            if (keys['s'] || keys['arrowdown']) player.y += player.speed;
+            if (keys['a'] || keys['arrowleft']) player.x -= player.speed;
+            if (keys['d'] || keys['arrowright']) player.x += player.speed;
+            
+            // Keep player in bounds
+            player.x = Math.max(player.size, Math.min(canvas.width - player.size, player.x));
+            player.y = Math.max(player.size, Math.min(canvas.height - player.size, player.y));
+            
+            // Shooting
+            const currentWeapon = weapons[player.weapon];
+            if (shooting && Date.now() - lastShotTime > currentWeapon.cooldown) {
+                const baseAngle = Math.atan2(mouseY - player.y, mouseX - player.x);
+                
+                // Fire multiple bullets for weapons like shotgun
+                for (let i = 0; i < currentWeapon.bullets; i++) {
+                    let angle = baseAngle;
+                    if (currentWeapon.bullets > 1) {
+                        // Spread bullets
+                        angle += (Math.random() - 0.5) * currentWeapon.spread;
+                    }
+                    
+                    const targetX = player.x + Math.cos(angle) * 100;
+                    const targetY = player.y + Math.sin(angle) * 100;
+                    bullets.push(new Bullet(player.x, player.y, targetX, targetY, player.weapon));
+                }
+                lastShotTime = Date.now();
+            }
+        }
+        
+        function updateBullets() {
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                if (bullets[i].update()) {
+                    bullets.splice(i, 1);
+                    continue;
+                }
+                
+                let bulletRemoved = false;
+                
+                // Check collision with enemies
+                for (let j = enemies.length - 1; j >= 0; j--) {
+                    const enemy = enemies[j];
+                    const dx = bullets[i].x - enemy.x;
+                    const dy = bullets[i].y - enemy.y;
+                    const distance = Math.sqrt(dx * dx + dy * dy);
+                    
+                    if (distance < bullets[i].size + enemy.size) {
+                        // Apply knockback
+                        if (bullets[i].knockback > 0) {
+                            const knockbackAngle = Math.atan2(enemy.y - bullets[i].y, enemy.x - bullets[i].x);
+                            enemy.knockbackX = Math.cos(knockbackAngle) * bullets[i].knockback;
+                            enemy.knockbackY = Math.sin(knockbackAngle) * bullets[i].knockback;
+                        }
+                        
+                        enemy.health -= bullets[i].damage;
+                        bullets[i].hitCount++;
+                        
+                        // Create hit particles
+                        for (let k = 0; k < 3; k++) {
+                            particles.push(new Particle(enemy.x, enemy.y, bullets[i].color));
+                        }
+                        
+                        // Explosive damage
+                        if (bullets[i].explosive) {
+                            explosions.push(new Explosion(bullets[i].x, bullets[i].y, 50));
+                            
+                            // Damage nearby enemies
+                            for (let k = 0; k < enemies.length; k++) {
+                                const ex = enemies[k];
+                                const edx = ex.x - bullets[i].x;
+                                const edy = ex.y - bullets[i].y;
+                                const edist = Math.sqrt(edx * edx + edy * edy);
+                                
+                                if (edist < 50) {
+                                    ex.health -= bullets[i].damage;
+                                }
+                            }
+                        }
+                        
+                        if (enemy.health <= 0) {
+                            // Weapon drop chance based on rarity
+                            const dropRoll = Math.random();
+                            let cumulativeChance = 0;
+                            
+                            for (const [weaponType, chance] of Object.entries(weaponRarity)) {
+                                cumulativeChance += chance * 0.08; // 8% total drop chance
+                                if (dropRoll < cumulativeChance) {
+                                    pickups.push(new Pickup(enemy.x, enemy.y, weaponType));
+                                    break;
+                                }
+                            }
+                            
+                            enemies.splice(j, 1);
+                            enemiesRemaining--;
+                            
+                            // Score based on enemy type
+                            const scoreValues = { basic: 10, fast: 15, tank: 30, speedy: 40, armored: 50, swarm: 8, brute: 60, boss: 100 };
+                            score += scoreValues[enemy.type] || 10;
+                            
+                            // Create explosion particles
+                            for (let k = 0; k < 8; k++) {
+                                particles.push(new Particle(enemy.x, enemy.y, enemy.color));
+                            }
+                        }
+                        
+                        // Check if bullet should be removed (no pierce or hit limit reached)
+                        if (bullets[i].pierce === 0 || bullets[i].hitCount > bullets[i].pierce) {
+                            bullets.splice(i, 1);
+                            bulletRemoved = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        
+        function updateEnemies() {
+            enemies.forEach(enemy => enemy.update());
+        }
+        
+        function updateParticles() {
+            for (let i = particles.length - 1; i >= 0; i--) {
+                if (particles[i].update()) {
+                    particles.splice(i, 1);
+                }
+            }
+        }
+        
+        function updatePickups() {
+            for (let i = pickups.length - 1; i >= 0; i--) {
+                if (pickups[i].update()) {
+                    pickups.splice(i, 1);
+                }
+            }
+        }
+        
+        function updateExplosions() {
+            for (let i = explosions.length - 1; i >= 0; i--) {
+                if (explosions[i].update()) {
+                    explosions.splice(i, 1);
+                }
+            }
+        }
+        
+        function draw() {
+            // Clear canvas with trail effect
+            ctx.fillStyle = 'rgba(0, 17, 0, 0.1)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            // Draw particles
+            particles.forEach(particle => particle.draw());
+            
+            // Draw explosions
+            explosions.forEach(explosion => explosion.draw());
+            
+            // Draw pickups
+            pickups.forEach(pickup => pickup.draw());
+            
+            // Draw bullets
+            bullets.forEach(bullet => bullet.draw());
+            
+            // Draw enemies
+            enemies.forEach(enemy => enemy.draw());
+            
+            // Draw player
+            ctx.fillStyle = '#00ff00';
+            ctx.fillRect(player.x - player.size/2, player.y - player.size/2, player.size, player.size);
+            
+            // Draw player health bar
+            const barWidth = 60;
+            const barHeight = 6;
+            ctx.fillStyle = '#333';
+            ctx.fillRect(player.x - barWidth/2, player.y - player.size/2 - 15, barWidth, barHeight);
+            ctx.fillStyle = player.health > 50 ? '#00ff00' : (player.health > 25 ? '#ffff00' : '#ff0000');
+            ctx.fillRect(player.x - barWidth/2, player.y - player.size/2 - 15, 
+                (player.health / player.maxHealth) * barWidth, barHeight);
+            
+            // Draw weapon indicator
+            ctx.fillStyle = weapons[player.weapon].color;
+            ctx.font = '12px Courier New';
+            ctx.fillText(player.weapon.toUpperCase(), player.x - 20, player.y + player.size + 20);
+        }
+        
+        function updateUI() {
+            document.getElementById('wave').textContent = wave;
+            document.getElementById('score').textContent = score;
+            document.getElementById('health').textContent = player.health;
+            document.getElementById('enemies').textContent = enemiesRemaining;
+        }
+        
+        function gameOver() {
+            gameRunning = false;
+            document.getElementById('finalScore').textContent = score;
+            document.getElementById('finalWave').textContent = wave;
+            document.getElementById('gameOver').style.display = 'block';
+        }
+        
+        function restartGame() {
+            gameRunning = true;
+            wave = 1;
+            score = 0;
+            enemiesRemaining = 0;
+            waveComplete = false;
+            nextWaveTimer = 0;
+            player.x = canvas.width / 2;
+            player.y = canvas.height / 2;
+            player.health = player.maxHealth;
+            player.weapon = 'pistol';
+            bullets = [];
+            enemies = [];
+            particles = [];
+            pickups = [];
+            explosions = [];
+            document.getElementById('gameOver').style.display = 'none';
+            spawnWave();
+            gameLoop();
+        }
+        
+        function gameLoop() {
+            if (!gameRunning) return;
+            
+            updatePlayer();
+            updateBullets();
+            updateEnemies();
+            updateParticles();
+            updatePickups();
+            updateExplosions();
+            
+            // Check if wave is complete
+            if (enemiesRemaining <= 0 && enemies.length === 0 && !waveComplete) {
+                waveComplete = true;
+                nextWaveTimer = Date.now() + 2000; // 2 second delay
+                // Heal player slightly between waves
+                player.health = Math.min(player.maxHealth, player.health + 10);
+            }
+            
+            // Start next wave after timer
+            if (waveComplete && Date.now() >= nextWaveTimer) {
+                wave++;
+                spawnWave();
+            }
+            
+            // Check game over
+            if (player.health <= 0) {
+                gameOver();
+                return;
+            }
+            
+            draw();
+            updateUI();
+            
+            requestAnimationFrame(gameLoop);
+        }
+        
+        // Start the game
+        spawnWave();
+        gameLoop();
+    </script>
+</body>
+</html>
